@@ -66,7 +66,19 @@ async def test_get_syllabus_reads_simple_syllabus_from_navbar(make_client, monke
                     "<script>document.forms[0].submit()</script>"
                 )
                 return await route.fulfill(body=body, **html)
-        if url.netloc == "school.simplesyllabus.com" and request.method == "POST":
+            if url.path == "/d2l/lti/authenticate":
+                if "d2lSessionVal=good" not in seen_cookies[-1]:
+                    return await route.fulfill(body="<p>Log in</p>", **html)
+                body = (
+                    '<form method="post" action="https://school.simplesyllabus.com/launch">'
+                    '<input name="id_token" value="signed"></form>'
+                    "<script>document.forms[0].submit()</script>"
+                )
+                return await route.fulfill(body=body, **html)
+        if url.netloc == "school.simplesyllabus.com" and url.path == "/lti":
+            redirect = f"<script>location.replace('{BASE}/d2l/lti/authenticate?state=1')</script>"
+            return await route.fulfill(body=redirect, **html)
+        if url.netloc == "school.simplesyllabus.com" and url.path == "/launch":
             return await route.fulfill(body=TOOL_PAGE, **html)
         await route.abort()
 
@@ -101,7 +113,7 @@ async def test_get_syllabus_reads_simple_syllabus_from_navbar(make_client, monke
     assert result["found"] is True, result
     assert result["source"] == "navbar"
     assert result["text"] == SYLLABUS.strip()
-    assert result["tool_url"] == "https://school.simplesyllabus.com/lti"
+    assert result["tool_url"] == "https://school.simplesyllabus.com/launch"
     assert result["url"] == BASE + QUICKLINK
     assert result["navbar_links"] == [
         {"text": "Syllabus policy", "url": BASE + "/d2l/lms/syllabus-policy.html"}

@@ -72,13 +72,18 @@ def html_to_text(html: str) -> str:
     return _clean_lines("".join(parser.parts))
 
 
+def _tidy_pdf_page(text: str) -> str:
+    lines = [re.sub(r"[ \t]{2,}", " ", line).strip() for line in text.splitlines()]
+    return re.sub(r"\n{3,}", "\n\n", "\n".join(lines)).strip()
+
+
 def pdf_to_text(data: bytes) -> str:
     from pypdf import PdfReader
     from pypdf.errors import PyPdfError
 
     try:
         reader = PdfReader(io.BytesIO(data))
-        pages = [(page.extract_text() or "").strip() for page in reader.pages]
+        pages = [_tidy_pdf_page(page.extract_text() or "") for page in reader.pages]
     except (PyPdfError, ValueError, KeyError) as exc:
         raise UnsupportedDocument(f"Cannot read the PDF: {exc}") from exc
     if len(pages) == 1:

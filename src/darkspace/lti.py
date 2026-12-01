@@ -88,6 +88,11 @@ def _is_login_page(url: str, host: str) -> bool:
     return parsed.host.endswith(("microsoftonline.com", "login.microsoft.com", "sso.purdue.edu"))
 
 
+def _frame_location(url: str) -> str:
+    parsed = httpx.URL(url)
+    return f"{parsed.host}{parsed.path}" if parsed.host else url[:40]
+
+
 async def _frame_text(frame: Any) -> str:
     try:
         return await frame.evaluate("() => document.body ? document.body.innerText : ''")
@@ -140,7 +145,14 @@ async def read_tool_page(
             context = await browser.new_context()
             await context.add_cookies(
                 [
-                    {"name": k, "value": v, "domain": host, "path": "/", "secure": True}
+                    {
+                        "name": k,
+                        "value": v,
+                        "domain": host,
+                        "path": "/",
+                        "secure": True,
+                        "sameSite": "None",
+                    }
                     for k, v in cookies.items()
                 ]
             )
@@ -163,9 +175,10 @@ async def read_tool_page(
                 path = state_dir() / "lti-failure.png"
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
                 await page.screenshot(path=str(path), full_page=True)
+                frames = ", ".join(_frame_location(f.url) for f in page.frames)
                 raise BrightspaceError(
                     f"The tool page did not load in {timeout:.0f} seconds. "
-                    f"A screenshot is in {path}."
+                    f"Frames: {frames}. A screenshot is in {path}."
                 )
             return ToolPage(last, frame_url)
         except PlaywrightError as exc:
