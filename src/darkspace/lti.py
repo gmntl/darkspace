@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 import os
 import re
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from html.parser import HTMLParser
 from typing import Any
 
@@ -18,6 +18,8 @@ TOOL_HOSTS = ("simplesyllabus.com",)
 MIN_TEXT = 200
 STABLE_POLLS = 3
 STABLE_POLLS_UNKNOWN_HOST = 8
+FRAME_SECONDS = 25.0
+MAX_PROBLEMS = 8
 
 _browser_lock = asyncio.Lock()
 
@@ -149,10 +151,68 @@ class ToolPage:
     url: str
 
 
+@dataclass
+class _Wait:
+    text: str = ""
+    frame_url: str = ""
+    tool_url: str = ""
+    details: dict[str, Any] = field(default_factory=dict)
+
+
+async def _wait_for_text(page: Any, host: str, seconds: float) -> _Wait:
+    """Poll the tool frame of a page until its text stops changing."""
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + seconds
+    result, stable = _Wait(), 0
+    while loop.time() < deadline:
+        if _is_login_page(page.url, host):
+            raise AuthError(AUTH_HINT)
+        frame, known = _pick_frame(page, host)
+        text, result.details = await _frame_text(frame) if frame else ("", {})
+        stable = stable + 1 if text and text == result.text else 0
+        result.text, result.frame_url = text, frame.url if frame else ""
+        if known:
+            result.tool_url = frame.url
+        needed = STABLE_POLLS if known else STABLE_POLLS_UNKNOWN_HOST
+        if len(text) >= MIN_TEXT and stable >= needed:
+            break
+        await asyncio.sleep(1)
+    return result
+
+
+def _watch_network(context: Any, host: str) -> list[str]:
+    """Record failed requests to other hosts and console errors, for error messages."""
+    problems: list[str] = []
+
+    def add(problem: str) -> None:
+        if len(problems) < MAX_PROBLEMS:
+            problems.append(problem[:160])
+
+    def on_response(response: Any) -> None:
+        if response.status >= 400 and httpx.URL(response.url).host != host:
+            add(f"{response.status} {_frame_location(response.url)}")
+
+    def on_failed(request: Any) -> None:
+        if httpx.URL(request.url).host != host:
+            add(f"failed {_frame_location(request.url)}: {request.failure}")
+
+    def on_page(page: Any) -> None:
+        page.on("console", lambda m: m.type == "error" and add(f"console: {m.text}"))
+
+    context.on("response", on_response)
+    context.on("requestfailed", on_failed)
+    context.on("page", on_page)
+    return problems
+
+
 async def read_tool_page(
     base_url: str, cookies: dict[str, str], url: str, timeout: float = 60.0
 ) -> ToolPage:
-    """Open a Brightspace page in headless Chromium and return the text of the LTI tool frame."""
+    """Open a Brightspace page in headless Chromium and return the text of the LTI tool.
+
+    If the tool does not show text in its frame, darkspace opens the tool's URL as a
+    top-level page in the same browser, which has the tool session from the launch.
+    """
     try:
         from playwright.async_api import Error as PlaywrightError
         from playwright.async_api import async_playwright
@@ -164,6 +224,7 @@ async def read_tool_page(
     host = httpx.URL(base_url).host
     executable = os.environ.get("BRIGHTSPACE_BROWSER") or None
     loop = asyncio.get_running_loop()
+    started = loop.time()
     async with _browser_lock, async_playwright() as pw:
         try:
             browser = await pw.chromium.launch(
@@ -177,6 +238,7 @@ async def read_tool_page(
             ) from exc
         try:
             context = await browser.new_context()
+            problems = _watch_network(context, host)
             await context.add_cookies(
                 [
                     {
@@ -192,30 +254,27 @@ async def read_tool_page(
             )
             page = await context.new_page()
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
-            deadline = loop.time() + timeout
-            last, stable, frame_url = "", 0, ""
-            details: dict[str, Any] = {}
-            while loop.time() < deadline:
-                if _is_login_page(page.url, host):
-                    raise AuthError(AUTH_HINT)
-                frame, known = _pick_frame(page, host)
-                text, details = await _frame_text(frame) if frame else ("", {})
-                stable = stable + 1 if text and text == last else 0
-                last, frame_url = text, frame.url if frame else ""
-                needed = STABLE_POLLS if known else STABLE_POLLS_UNKNOWN_HOST
-                if len(text) >= MIN_TEXT and stable >= needed:
-                    break
-                await asyncio.sleep(1)
-            if not last:
+            framed = await _wait_for_text(page, host, min(FRAME_SECONDS, timeout))
+            result, shown = framed, page
+            if not framed.text and framed.tool_url:
+                top = await context.new_page()
+                remaining = max(timeout - (loop.time() - started), 10.0)
+                await top.goto(
+                    framed.tool_url, wait_until="domcontentloaded", timeout=remaining * 1000
+                )
+                result, shown = await _wait_for_text(top, host, remaining), top
+            if not result.text:
                 path = state_dir() / "lti-failure.png"
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
-                await page.screenshot(path=str(path), full_page=True)
+                await shown.screenshot(path=str(path), full_page=True)
                 frames = ", ".join(_frame_location(f.url) for f in page.frames)
                 raise BrightspaceError(
-                    f"The tool page did not load in {timeout:.0f} seconds. "
-                    f"Frames: {frames}. Tool frame: {details}. A screenshot is in {path}."
+                    f"The tool page did not show text in {timeout:.0f} seconds. "
+                    f"Frames: {frames}. Tool frame: {framed.details}. "
+                    f"Top-level page: {result.details if shown is not page else 'not tried'}. "
+                    f"Problems: {problems or 'none'}. A screenshot is in {path}."
                 )
-            return ToolPage(last, frame_url)
+            return ToolPage(result.text, result.frame_url)
         except PlaywrightError as exc:
             raise BrightspaceError(f"The browser failed: {exc}") from exc
         finally:

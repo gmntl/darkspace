@@ -48,7 +48,16 @@ def test_find_links_prefers_lti_and_unescapes():
     assert links[0].is_lti and not links[1].is_lti
 
 
-@pytest.mark.parametrize("tool_page", [TOOL_PAGE, SHADOW_TOOL_PAGE], ids=["plain", "shadow"])
+TOP_ONLY_TOOL_PAGE = f"""<!doctype html><body></body><script>
+if (window.top === window) document.body.innerText = {SYLLABUS!r};
+</script>"""
+
+
+@pytest.mark.parametrize(
+    "tool_page",
+    [TOOL_PAGE, SHADOW_TOOL_PAGE, TOP_ONLY_TOOL_PAGE],
+    ids=["plain", "shadow", "top-level only"],
+)
 async def test_get_syllabus_reads_simple_syllabus_from_navbar(make_client, monkeypatch, tool_page):
     playwright = pytest.importorskip("playwright.async_api")
     seen_cookies: list[str] = []
@@ -99,6 +108,7 @@ async def test_get_syllabus_reads_simple_syllabus_from_navbar(make_client, monke
 
     monkeypatch.setattr(playwright.Browser, "new_context", new_context_with_routes)
     monkeypatch.setattr("darkspace.lti.STABLE_POLLS", 2)
+    monkeypatch.setattr("darkspace.lti.FRAME_SECONDS", 4.0)
 
     def api(request: httpx.Request) -> httpx.Response:
         path = request.url.path
