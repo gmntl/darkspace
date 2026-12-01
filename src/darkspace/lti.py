@@ -93,11 +93,45 @@ def _frame_location(url: str) -> str:
     return f"{parsed.host}{parsed.path}" if parsed.host else url[:40]
 
 
-async def _frame_text(frame: Any) -> str:
+FRAME_TEXT_JS = (
+    r"""() => {
+  const body = document.body;
+  const info = {state: document.readyState, title: document.title};
+  if (!body) return {text: "", ...info};
+  const inner = body.innerText || "";
+  info.inner = inner.trim().length;
+  info.elements = body.querySelectorAll("*").length;
+  if (info.inner >= MIN_TEXT) return {text: inner, ...info};
+  const skip = /^(SCRIPT|STYLE|NOSCRIPT|TEMPLATE|SVG|IFRAME)$/i;
+  const block = /^(P|DIV|LI|TR|H[1-6]|SECTION|ARTICLE|HEADER|FOOTER|TABLE|UL|OL|BR|DT|DD)$/i;
+  const parts = [];
+  const walk = (node) => {
+    if (node.nodeType === Node.TEXT_NODE) return void parts.push(node.data);
+    if (node.nodeType === Node.ELEMENT_NODE) {
+      if (skip.test(node.tagName)) return;
+      if (block.test(node.tagName)) parts.push("\n");
+      if (/^(TD|TH)$/i.test(node.tagName)) parts.push(" | ");
+      if (node.shadowRoot) walk(node.shadowRoot);
+    } else if (node.nodeType !== Node.DOCUMENT_FRAGMENT_NODE) {
+      return;
+    }
+    for (const child of node.childNodes) walk(child);
+  };
+  walk(body);
+  return {text: parts.join(""), ...info};
+}"""
+).replace("MIN_TEXT", str(MIN_TEXT))
+
+
+async def _frame_text(frame: Any) -> tuple[str, dict[str, Any]]:
+    """Return the text of a frame, and details about the frame for error messages."""
     try:
-        return await frame.evaluate("() => document.body ? document.body.innerText : ''")
-    except Exception:
-        return ""
+        result = await frame.evaluate(FRAME_TEXT_JS)
+    except Exception as exc:
+        return "", {"error": str(exc).splitlines()[0][:200]}
+    text = result.pop("text", "") or ""
+    lines = (" ".join(line.split()) for line in text.splitlines())
+    return "\n".join(line for line in lines if line), result
 
 
 def _pick_frame(page: Any, host: str) -> tuple[Any | None, bool]:
@@ -160,11 +194,12 @@ async def read_tool_page(
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
             deadline = loop.time() + timeout
             last, stable, frame_url = "", 0, ""
+            details: dict[str, Any] = {}
             while loop.time() < deadline:
                 if _is_login_page(page.url, host):
                     raise AuthError(AUTH_HINT)
                 frame, known = _pick_frame(page, host)
-                text = (await _frame_text(frame)).strip() if frame else ""
+                text, details = await _frame_text(frame) if frame else ("", {})
                 stable = stable + 1 if text and text == last else 0
                 last, frame_url = text, frame.url if frame else ""
                 needed = STABLE_POLLS if known else STABLE_POLLS_UNKNOWN_HOST
@@ -178,7 +213,7 @@ async def read_tool_page(
                 frames = ", ".join(_frame_location(f.url) for f in page.frames)
                 raise BrightspaceError(
                     f"The tool page did not load in {timeout:.0f} seconds. "
-                    f"Frames: {frames}. A screenshot is in {path}."
+                    f"Frames: {frames}. Tool frame: {details}. A screenshot is in {path}."
                 )
             return ToolPage(last, frame_url)
         except PlaywrightError as exc:

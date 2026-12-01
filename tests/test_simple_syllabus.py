@@ -31,6 +31,13 @@ TOOL_PAGE = f"""<!doctype html><body>Loading...</body><script>
 setTimeout(() => {{ document.body.innerText = {SYLLABUS!r}; }}, 800);
 </script>"""
 
+SHADOW_TOOL_PAGE = f"""<!doctype html><body><doc-view></doc-view></body><script>
+setTimeout(() => {{
+  const root = document.querySelector("doc-view").attachShadow({{mode: "open"}});
+  root.innerHTML = "<p>" + {SYLLABUS!r} + "</p>";
+}}, 800);
+</script>"""
+
 
 def test_find_links_prefers_lti_and_unescapes():
     links = find_links(HOME, BASE, re.compile("syllab", re.I))
@@ -41,7 +48,8 @@ def test_find_links_prefers_lti_and_unescapes():
     assert links[0].is_lti and not links[1].is_lti
 
 
-async def test_get_syllabus_reads_simple_syllabus_from_navbar(make_client, monkeypatch):
+@pytest.mark.parametrize("tool_page", [TOOL_PAGE, SHADOW_TOOL_PAGE], ids=["plain", "shadow"])
+async def test_get_syllabus_reads_simple_syllabus_from_navbar(make_client, monkeypatch, tool_page):
     playwright = pytest.importorskip("playwright.async_api")
     seen_cookies: list[str] = []
 
@@ -79,7 +87,7 @@ async def test_get_syllabus_reads_simple_syllabus_from_navbar(make_client, monke
             redirect = f"<script>location.replace('{BASE}/d2l/lti/authenticate?state=1')</script>"
             return await route.fulfill(body=redirect, **html)
         if url.netloc == "school.simplesyllabus.com" and url.path == "/launch":
-            return await route.fulfill(body=TOOL_PAGE, **html)
+            return await route.fulfill(body=tool_page, **html)
         await route.abort()
 
     original = playwright.Browser.new_context
