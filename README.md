@@ -17,8 +17,10 @@ darkspace is an MCP server for D2L Brightspace. It uses the Brightspace Valence 
 | `list_courses` | Lists your courses. Other tools use the `course_id` from this list. |
 | `get_upcoming` | Lists calendar events across your courses: due dates, quizzes and events. |
 | `get_announcements` | Lists the announcements of a course. |
+| `get_syllabus` | Finds the syllabus of a course and gives its text. It also reads Simple Syllabus. |
 | `get_course_content` | Shows the modules and topics of a course. |
 | `get_topic` | Shows one content topic. |
+| `read_topic` | Gives the text of a content topic: HTML, PDF, Word (`.docx`), PowerPoint (`.pptx`), text files or an LTI tool page. |
 | `download_topic_file` | Downloads the file of a topic to the disk of the computer that runs darkspace. |
 | `list_assignments` | Lists assignments with instructions, due dates and your submission status. |
 | `get_grades` | Shows your released grades and your final grade. |
@@ -28,6 +30,32 @@ darkspace is an MCP server for D2L Brightspace. It uses the Brightspace Valence 
 | `api_get` | Sends a GET request to a Valence API route. Use it when no other tool fits. |
 
 All tools only read data from Brightspace.
+
+### Syllabus
+
+Brightspace does not have a syllabus API. `get_syllabus` looks for the syllabus in these sources:
+
+| Source | Location |
+| --- | --- |
+| `content` | Content topics and modules with a title such as "Syllabus", "Course information" or "Course policies". darkspace reads files and LTI tool links. |
+| `navbar` | The "Syllabus" link in the course navigation bar. At Purdue, this link usually opens Simple Syllabus. |
+| `overview` | The file attached to the course overview. |
+
+With `source="auto"`, darkspace reads the first item that it can convert to text, in this sequence:
+
+1. Content files with "syllabus" in the title.
+2. The "Syllabus" link in the navigation bar.
+3. LTI tool links with "syllabus" in the title.
+4. The course overview file.
+5. Other matches in the content.
+
+The result also gives the text of the course overview and a list of the other matches. To read a different match, the agent calls `get_syllabus` with a different `source`, or calls `read_topic` with a `topic_id`.
+
+Simple Syllabus and other LTI tools show the syllabus in a frame, with JavaScript. To read it, darkspace opens the link in a headless Chromium with the Brightspace session cookies, then gets the text of the tool frame. This takes some seconds. It does not work with `BRIGHTSPACE_TOKEN`. If the page does not load, darkspace saves a screenshot to `lti-failure.png` in the state folder.
+
+darkspace cannot read scanned PDFs or images, because they do not contain text. Use `download_topic_file` for these files.
+
+Long text comes in parts of 40,000 characters. When the result has `next_offset`, the agent calls the tool again with `offset` set to that value. darkspace keeps the text for 10 minutes, so the next parts do not open the file or the browser again.
 
 ## How the login works
 

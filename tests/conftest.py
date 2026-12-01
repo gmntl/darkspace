@@ -23,6 +23,7 @@ def anyio_backend():
 @pytest.fixture
 def make_client(tmp_path):
     created: list[Brightspace] = []
+    server._text_cache.clear()
 
     def make(handler: Handler, refresh=None, **config) -> Brightspace:
         def routed(request: httpx.Request) -> httpx.Response:
@@ -42,3 +43,4 @@ def make_client(tmp_path):
 
     yield make
     server._client = None
+    server._text_cache.clear()

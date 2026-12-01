@@ -1,0 +1,174 @@
+"""Read pages of LTI tools, such as Simple Syllabus, that Brightspace shows in a frame."""
+
+from __future__ import annotations
+
+import asyncio
+import os
+import re
+from dataclasses import dataclass
+from html.parser import HTMLParser
+from typing import Any
+
+import httpx
+
+from darkspace.client import AUTH_HINT, AuthError, BrightspaceError
+from darkspace.state import state_dir
+
+TOOL_HOSTS = ("simplesyllabus.com",)
+MIN_TEXT = 200
+STABLE_POLLS = 3
+STABLE_POLLS_UNKNOWN_HOST = 8
+
+_browser_lock = asyncio.Lock()
+
+
+@dataclass(frozen=True)
+class NavLink:
+    text: str
+    url: str
+
+    @property
+    def is_lti(self) -> bool:
+        return "type=lti" in self.url or "/lti/" in self.url
+
+
+class _LinkFinder(HTMLParser):
+    def __init__(self) -> None:
+        super().__init__()
+        self.links: list[tuple[str, str]] = []
+        self._open: tuple[str, list[str]] | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        values = {k: v or "" for k, v in attrs}
+        href = values.get("href", "")
+        if tag == "d2l-menu-item-link" and href:
+            self.links.append((values.get("text", ""), href))
+        elif tag == "a" and href:
+            self._open = (href, [values.get("aria-label", "")])
+
+    def handle_data(self, data: str) -> None:
+        if self._open:
+            self._open[1].append(data)
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "a" and self._open:
+            href, parts = self._open
+            self.links.append((" ".join(" ".join(parts).split()), href))
+            self._open = None
+
+
+def find_links(html: str, base_url: str, pattern: re.Pattern[str]) -> list[NavLink]:
+    """Return the links whose text matches pattern, LTI launches first."""
+    finder = _LinkFinder()
+    finder.feed(html)
+    found: dict[str, NavLink] = {}
+    for text, href in finder.links:
+        if pattern.search(text) and not href.startswith(("#", "javascript:")):
+            url = str(httpx.URL(base_url).join(href))
+            found.setdefault(url, NavLink(text, url))
+    return sorted(found.values(), key=lambda link: not link.is_lti)
+
+
+def is_lti_url(url: str | None, base_url: str) -> bool:
+    if not url:
+        return False
+    parsed = httpx.URL(base_url).join(url)
+    return parsed.host == httpx.URL(base_url).host and NavLink("", str(parsed)).is_lti
+
+
+def _is_tool_frame(url: str, host: str) -> bool:
+    parsed = httpx.URL(url)
+    return parsed.scheme == "https" and bool(parsed.host) and parsed.host != host
+
+
+def _is_login_page(url: str, host: str) -> bool:
+    parsed = httpx.URL(url)
+    if parsed.host == host:
+        return "/d2l/login" in parsed.path.lower()
+    return parsed.host.endswith(("microsoftonline.com", "login.microsoft.com", "sso.purdue.edu"))
+
+
+async def _frame_text(frame: Any) -> str:
+    try:
+        return await frame.evaluate("() => document.body ? document.body.innerText : ''")
+    except Exception:
+        return ""
+
+
+def _pick_frame(page: Any, host: str) -> tuple[Any | None, bool]:
+    """Return the frame of the tool and whether its host is a known tool host."""
+    frames = [f for f in page.frames if _is_tool_frame(f.url, host)]
+    known = [f for f in frames if httpx.URL(f.url).host.endswith(TOOL_HOSTS)]
+    if known:
+        return known[-1], True
+    return (frames[-1] if frames else None), False
+
+
+@dataclass(frozen=True)
+class ToolPage:
+    text: str
+    url: str
+
+
+async def read_tool_page(
+    base_url: str, cookies: dict[str, str], url: str, timeout: float = 60.0
+) -> ToolPage:
+    """Open a Brightspace page in headless Chromium and return the text of the LTI tool frame."""
+    try:
+        from playwright.async_api import Error as PlaywrightError
+        from playwright.async_api import async_playwright
+    except ImportError as exc:
+        raise BrightspaceError("Playwright is not installed. Run `uv sync`.") from exc
+    if not cookies:
+        raise BrightspaceError("Reading LTI tools needs a login session, not BRIGHTSPACE_TOKEN.")
+
+    host = httpx.URL(base_url).host
+    executable = os.environ.get("BRIGHTSPACE_BROWSER") or None
+    loop = asyncio.get_running_loop()
+    async with _browser_lock, async_playwright() as pw:
+        try:
+            browser = await pw.chromium.launch(
+                headless=True,
+                channel=None if executable else "chromium",
+                executable_path=executable,
+            )
+        except PlaywrightError as exc:
+            raise BrightspaceError(
+                f"Cannot start the browser: {exc}\nRun `uv run playwright install chromium`."
+            ) from exc
+        try:
+            context = await browser.new_context()
+            await context.add_cookies(
+                [
+                    {"name": k, "value": v, "domain": host, "path": "/", "secure": True}
+                    for k, v in cookies.items()
+                ]
+            )
+            page = await context.new_page()
+            await page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
+            deadline = loop.time() + timeout
+            last, stable, frame_url = "", 0, ""
+            while loop.time() < deadline:
+                if _is_login_page(page.url, host):
+                    raise AuthError(AUTH_HINT)
+                frame, known = _pick_frame(page, host)
+                text = (await _frame_text(frame)).strip() if frame else ""
+                stable = stable + 1 if text and text == last else 0
+                last, frame_url = text, frame.url if frame else ""
+                needed = STABLE_POLLS if known else STABLE_POLLS_UNKNOWN_HOST
+                if len(text) >= MIN_TEXT and stable >= needed:
+                    break
+                await asyncio.sleep(1)
+            if not last:
+                path = state_dir() / "lti-failure.png"
+                path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+                await page.screenshot(path=str(path), full_page=True)
+                raise BrightspaceError(
+                    f"The tool page did not load in {timeout:.0f} seconds. "
+                    f"A screenshot is in {path}."
+                )
+            return ToolPage(last, frame_url)
+        except PlaywrightError as exc:
+            raise BrightspaceError(f"The browser failed: {exc}") from exc
+        finally:
+            await browser.close()

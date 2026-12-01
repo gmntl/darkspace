@@ -30,6 +30,7 @@ python313Packages.buildPythonApplication {
     httpx
     mcp
     playwright
+    pypdf
     starlette
     uvicorn
   ];

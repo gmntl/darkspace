@@ -40,6 +40,13 @@ class ForbiddenError(BrightspaceError):
 
 
 @dataclass(frozen=True)
+class Fetched:
+    content: bytes
+    content_type: str
+    filename: str
+
+
+@dataclass(frozen=True)
 class Config:
     base_url: str
     token: str | None = None
@@ -144,6 +151,14 @@ class Brightspace:
         self._http.cookies.clear()
         for name, value in cookies.items():
             self._http.cookies.set(name, value, domain=self._host)
+
+    @property
+    def cookies(self) -> dict[str, str]:
+        return {cookie.name: cookie.value for cookie in self._http.cookies.jar}
+
+    async def get_html(self, url: str) -> str:
+        response = await self.request("GET", url, headers={"Accept": "text/html"})
+        return response.text
 
     async def aclose(self) -> None:
         await self._http.aclose()
@@ -290,16 +305,48 @@ class Brightspace:
                 break
         return items[:limit] if limit is not None else items
 
-    async def download(self, url: str, directory: Path, fallback_name: str) -> Path:
-        self._check_same_host(url)
-        directory.mkdir(parents=True, exist_ok=True)
+    async def _with_refresh(self, call: Callable[[], Awaitable[Any]]) -> Any:
         generation = self._generation
         try:
-            return await self._download_once(url, directory, fallback_name)
+            return await call()
         except (AuthError, ForbiddenError) as exc:
             if not await self._try_refresh(exc, generation):
                 raise
-            return await self._download_once(url, directory, fallback_name)
+            return await call()
+
+    async def download(self, url: str, directory: Path, fallback_name: str) -> Path:
+        self._check_same_host(url)
+        directory.mkdir(parents=True, exist_ok=True)
+        return await self._with_refresh(lambda: self._download_once(url, directory, fallback_name))
+
+    async def fetch(self, url: str, max_bytes: int) -> Fetched:
+        """Read a file into memory. Raise BrightspaceError if it is larger than max_bytes."""
+        self._check_same_host(url)
+        return await self._with_refresh(lambda: self._fetch_once(url, max_bytes))
+
+    async def _fetch_once(self, url: str, max_bytes: int) -> Fetched:
+        too_large = BrightspaceError(
+            f"The file is larger than {max_bytes // (1024 * 1024)} MB. "
+            "Use download_topic_file instead."
+        )
+        async with self._limit, self._http.stream("GET", url) as response:
+            if response.is_error:
+                await response.aread()
+            self._check_response(response)
+            length = response.headers.get("content-length", "")
+            if length.isdigit() and int(length) > max_bytes:
+                raise too_large
+            content = bytearray()
+            async for chunk in response.aiter_bytes():
+                content += chunk
+                if len(content) > max_bytes:
+                    raise too_large
+            return Fetched(
+                content=bytes(content),
+                content_type=response.headers.get("content-type", ""),
+                filename=_filename_from_disposition(response.headers.get("content-disposition"))
+                or "",
+            )
 
     async def _download_once(self, url: str, directory: Path, fallback_name: str) -> Path:
         async with self._limit, self._http.stream("GET", url) as response:

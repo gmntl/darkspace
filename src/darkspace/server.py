@@ -3,21 +3,36 @@
 from __future__ import annotations
 
 import asyncio
+import re
+import time
+from collections.abc import Awaitable, Callable
 from dataclasses import replace
 from datetime import UTC, datetime, timedelta
 from functools import partial
-from html.parser import HTMLParser
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from mcp.server.mcpserver import MCPServer
 from mcp.types import ToolAnnotations
 
 from darkspace.auth import Session, refresh_session
 from darkspace.client import Brightspace, BrightspaceError, Config, utc_iso
+from darkspace.documents import UnsupportedDocument, html_to_text, to_text
+from darkspace.lti import NavLink, find_links, is_lti_url, read_tool_page
 from darkspace.passkey import load_passkey
 
 COURSE_OFFERING_TYPE_ID = 3
+LINK_TOPIC_TYPE = 3
+MAX_FILE_BYTES = 30 * 1024 * 1024
+DEFAULT_MAX_CHARS = 40_000
+MAX_SYLLABUS_ATTEMPTS = 4
+TEXT_CACHE_SECONDS = 600
+TEXT_CACHE_SIZE = 16
+
+SYLLABUS_TITLE = re.compile(r"syllab", re.IGNORECASE)
+COURSE_INFO_TITLE = re.compile(
+    r"course\s+(outline|information|info|overview|policies|policy)", re.IGNORECASE
+)
 
 SUBMISSION_STATUS = {0: "unsubmitted", 1: "submitted", 2: "draft", 3: "published"}
 ENTITY_KIND = {
@@ -33,7 +48,8 @@ mcp = MCPServer(
     instructions=(
         "Read data from D2L Brightspace for the signed-in user. "
         "Call list_courses first: course_id in the other tools is the OrgUnit Id it returns. "
-        "Dates are UTC ISO 8601."
+        "Use get_syllabus for the syllabus of a course, and read_topic for the text "
+        "of other course files. Dates are UTC ISO 8601."
     ),
 )
 
@@ -58,30 +74,6 @@ def client() -> Brightspace:
             refresh = partial(refresh_session, config.base_url)
         _client = Brightspace(config, refresh=refresh)
     return _client
-
-
-class _TextExtractor(HTMLParser):
-    BLOCK = {"p", "div", "br", "li", "tr", "h1", "h2", "h3", "h4", "h5", "h6", "ul", "ol"}
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.parts: list[str] = []
-
-    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
-        if tag in self.BLOCK:
-            self.parts.append("\n")
-        if tag == "li":
-            self.parts.append("- ")
-
-    def handle_data(self, data: str) -> None:
-        self.parts.append(" ".join(data.split()) if data.strip() else " ")
-
-
-def html_to_text(html: str) -> str:
-    parser = _TextExtractor()
-    parser.feed(html)
-    lines = (line.strip() for line in "".join(parser.parts).splitlines())
-    return "\n".join(line for line in lines if line)
 
 
 def rich_text(value: Any) -> str | None:
@@ -220,7 +212,7 @@ def _toc_module(module: dict[str, Any]) -> dict[str, Any]:
 async def get_course_content(course_id: int) -> list[dict[str, Any]]:
     """Get the table of contents of a course: modules with their topics.
 
-    Use get_topic or download_topic_file with a topic_id from the result.
+    Use read_topic, get_topic or download_topic_file with a topic_id from the result.
     """
     bs = client()
     toc = await bs.get(await bs.le(f"{course_id}/content/toc"))
@@ -265,6 +257,291 @@ async def download_topic_file(
         fallback_name=f"topic-{topic_id}",
     )
     return {"path": str(path), "size_bytes": path.stat().st_size}
+
+
+def _check_paging(offset: int, max_chars: int) -> None:
+    if offset < 0:
+        raise BrightspaceError("offset must be 0 or more.")
+    if not 1_000 <= max_chars <= 200_000:
+        raise BrightspaceError("max_chars must be from 1000 to 200000.")
+
+
+_text_cache: dict[str, tuple[float, str, dict[str, Any]]] = {}
+
+
+async def _cached_text(
+    key: str, produce: Callable[[], Awaitable[tuple[str, dict[str, Any]]]]
+) -> tuple[str, dict[str, Any]]:
+    """Keep converted text for a short time, so that the next parts do not fetch it again."""
+    now = time.monotonic()
+    for old in [k for k, (at, _, _) in _text_cache.items() if now - at > TEXT_CACHE_SECONDS]:
+        del _text_cache[old]
+    if key not in _text_cache:
+        text, meta = await produce()
+        while len(_text_cache) >= TEXT_CACHE_SIZE:
+            del _text_cache[next(iter(_text_cache))]
+        _text_cache[key] = (now, text, meta)
+    _, text, meta = _text_cache[key]
+    return text, meta
+
+
+def _text_part(text: str, offset: int, max_chars: int) -> dict[str, Any]:
+    part = text[offset : offset + max_chars]
+    end = offset + len(part)
+    return compact(
+        {
+            "text": part,
+            "total_chars": len(text),
+            "next_offset": end if end < len(text) else None,
+        }
+    )
+
+
+async def _file_text(url: str) -> tuple[str, dict[str, Any]]:
+    async def produce() -> tuple[str, dict[str, Any]]:
+        fetched = await client().fetch(url, MAX_FILE_BYTES)
+        try:
+            text = await asyncio.to_thread(
+                to_text, fetched.content, fetched.content_type, fetched.filename
+            )
+        except UnsupportedDocument as exc:
+            raise BrightspaceError(f"{exc} Use download_topic_file to get the file.") from exc
+        if not text:
+            raise BrightspaceError(
+                "The file has no text. It can be a scanned PDF or an image. "
+                "Use download_topic_file to get the file."
+            )
+        return text, compact({"file_name": fetched.filename or None})
+
+    return await _cached_text(url, produce)
+
+
+async def _tool_text(url: str) -> tuple[str, dict[str, Any]]:
+    async def produce() -> tuple[str, dict[str, Any]]:
+        bs = client()
+        page = await read_tool_page(bs.config.base_url, bs.cookies, url)
+        return page.text, {"tool_url": page.url}
+
+    return await _cached_text(url, produce)
+
+
+@mcp.tool(annotations=READ)
+async def read_topic(
+    course_id: int, topic_id: int, offset: int = 0, max_chars: int = DEFAULT_MAX_CHARS
+) -> dict[str, Any]:
+    """Read the text of a content topic: HTML pages, PDF, Word (.docx), PowerPoint (.pptx)
+    and text files.
+
+    Long text comes in parts. If the result has next_offset, call again with
+    offset=next_offset. For a link to another site, the result has the URL and no text.
+    """
+    _check_paging(offset, max_chars)
+    bs = client()
+    topic = await bs.get(await bs.le(f"{course_id}/content/topics/{topic_id}"))
+    url = absolute_url(topic.get("Url"))
+    result = compact(
+        {
+            "topic_id": topic.get("Id"),
+            "title": topic.get("Title"),
+            "url": url,
+            "description": rich_text(topic.get("Description")) if offset == 0 else None,
+        }
+    )
+    if topic.get("TopicType") == LINK_TOPIC_TYPE:
+        if not is_lti_url(url, bs.config.base_url):
+            result["note"] = "This topic is a link to another site. darkspace cannot read it."
+            return result
+        text, meta = await _tool_text(url)
+    else:
+        text, meta = await _file_text(await bs.le(f"{course_id}/content/topics/{topic_id}/file"))
+    result.update(meta)
+    result.update(_text_part(text, offset, max_chars))
+    return result
+
+
+def _syllabus_candidates(
+    modules: list[dict[str, Any]], path: tuple[str, ...] = (), inherited: int = 0
+) -> list[dict[str, Any]]:
+    """Return the topics that can be the syllabus, best match first."""
+    found = []
+    for module in modules:
+        title = module.get("Title") or ""
+        module_score = max(
+            inherited,
+            4 if SYLLABUS_TITLE.search(title) else 1 if COURSE_INFO_TITLE.search(title) else 0,
+        )
+        for topic in module.get("Topics") or []:
+            topic_title = topic.get("Title") or ""
+            score = max(
+                module_score,
+                6 if SYLLABUS_TITLE.search(topic_title) else 0,
+                2 if COURSE_INFO_TITLE.search(topic_title) else 0,
+            )
+            if score:
+                is_file = str(topic.get("TypeIdentifier", "")).lower() == "file"
+                found.append(
+                    {
+                        "score": score + is_file,
+                        "is_file": is_file,
+                        "topic_id": topic.get("TopicId"),
+                        "title": topic_title,
+                        "module": " / ".join((*path, title)),
+                        "type": topic.get("TypeIdentifier"),
+                        "url": absolute_url(topic.get("Url")),
+                    }
+                )
+        found += _syllabus_candidates(module.get("Modules") or [], (*path, title), module_score)
+    found.sort(key=lambda c: -c["score"])
+    return found
+
+
+def _candidate_summary(candidate: dict[str, Any]) -> dict[str, Any]:
+    return compact({k: candidate.get(k) for k in ("topic_id", "title", "module", "type")})
+
+
+async def _course_overview(course_id: int) -> dict[str, Any]:
+    bs = client()
+    try:
+        return await bs.get(await bs.le(f"{course_id}/overview"))
+    except BrightspaceError:
+        return {}
+
+
+async def _navbar_links(course_id: int, strict: bool) -> list[NavLink]:
+    bs = client()
+    if not bs.cookies:
+        if strict:
+            raise BrightspaceError("Reading the navigation bar needs a login session.")
+        return []
+    try:
+        html = await bs.get_html(f"/d2l/home/{course_id}")
+    except BrightspaceError:
+        if strict:
+            raise
+        return []
+    return find_links(html, bs.config.base_url, SYLLABUS_TITLE)
+
+
+SyllabusSource = Literal["auto", "content", "navbar", "overview"]
+
+
+@mcp.tool(annotations=READ)
+async def get_syllabus(
+    course_id: int,
+    source: SyllabusSource = "auto",
+    offset: int = 0,
+    max_chars: int = DEFAULT_MAX_CHARS,
+) -> dict[str, Any]:
+    """Find the syllabus of a course and return its text.
+
+    darkspace looks in these sources:
+    - content: topics and modules with a title such as "Syllabus" or "Course information".
+      It reads files (HTML, PDF, Word, PowerPoint) and LTI tool links.
+    - navbar: the "Syllabus" link in the course navigation bar. This is usually
+      Simple Syllabus. darkspace opens it in a headless browser, which takes some seconds.
+    - overview: the file attached to the course overview.
+    With source="auto", darkspace reads the best match: a content file named "Syllabus",
+    then the navbar link, then the other matches. The result lists the other sources;
+    to read one, call again with that source, or use read_topic for a content topic.
+
+    Long text comes in parts. If the result has next_offset, call get_syllabus again with
+    the same arguments and offset=next_offset.
+    """
+    _check_paging(offset, max_chars)
+    bs = client()
+    use = {"content", "navbar", "overview"} if source == "auto" else {source}
+    toc, overview, navbar = await asyncio.gather(
+        bs.get(await bs.le(f"{course_id}/content/toc")),
+        _course_overview(course_id),
+        _navbar_links(course_id, strict=source == "navbar"),
+    )
+    candidates = _syllabus_candidates(toc.get("Modules") or [])
+    lti_topics = [
+        c for c in candidates if not c["is_file"] and is_lti_url(c["url"], bs.config.base_url)
+    ]
+    files = [c for c in candidates if c["is_file"]]
+
+    attempts: list[tuple[dict[str, Any], partial[Awaitable[tuple[str, dict[str, Any]]]]]] = []
+
+    def add_topics(items: list[dict[str, Any]]) -> None:
+        for c in items:
+            if c["is_file"]:
+                url = f"{course_id}/content/topics/{c['topic_id']}/file"
+                attempts.append((c, partial(_le_file_text, url)))
+            else:
+                attempts.append((c, partial(_tool_text, c["url"])))
+
+    if "content" in use:
+        add_topics([c for c in files if c["score"] >= 6])
+    if "navbar" in use:
+        for link in [link for link in navbar if link.is_lti][:1]:
+            label = {"source": "navbar", "title": link.text, "url": link.url}
+            attempts.append((label, partial(_tool_text, link.url)))
+    if "content" in use:
+        add_topics([c for c in lti_topics if c["score"] >= 6])
+    if "overview" in use and overview.get("HasAttachment"):
+        label = {"source": "overview", "title": "Course overview attachment"}
+        attempts.append((label, partial(_le_file_text, f"{course_id}/overview/attachment")))
+    if "content" in use:
+        add_topics([c for c in files if c["score"] < 6])
+        add_topics([c for c in lti_topics if c["score"] < 6])
+    if source == "overview" and not attempts:
+        raise BrightspaceError("The course overview of this course has no file.")
+    if source == "navbar" and not attempts:
+        raise BrightspaceError("The navigation bar of this course has no syllabus link.")
+
+    first_page = offset == 0
+    result: dict[str, Any] = {
+        "course_id": course_id,
+        "overview": rich_text(overview.get("Description")) if first_page else None,
+    }
+    skipped = []
+    used = None
+    browser_failed = False
+    for label, read in attempts[:MAX_SYLLABUS_ATTEMPTS]:
+        uses_browser = read.func is _tool_text
+        if uses_browser and browser_failed:
+            continue
+        try:
+            text, meta = await read()
+        except BrightspaceError as exc:
+            browser_failed = browser_failed or uses_browser
+            skipped.append({"title": label["title"], "reason": str(exc)})
+            continue
+        used = label
+        result.update(found=True, source=label.get("source", "content"))
+        result.update(_candidate_summary(label) if "topic_id" in label else {})
+        result.update(title=label["title"], url=label.get("url"))
+        result.update(meta)
+        result.update(_text_part(text, offset, max_chars))
+        break
+    else:
+        link = next((c for c in candidates if not c["is_file"]), None)
+        result["found"] = False
+        result["note"] = (
+            "No readable syllabus found. Use get_course_content to see the modules, "
+            "then read_topic to read a topic."
+        )
+        if link:
+            result["note"] += f" A link named {link['title']!r} goes to {link['url']}."
+
+    if first_page:
+        chosen = used.get("topic_id") if used else None
+        result["other_candidates"] = [
+            _candidate_summary(c) for c in candidates if c["topic_id"] != chosen
+        ][:10]
+        result["navbar_links"] = [
+            {"text": link.text, "url": link.url}
+            for link in navbar
+            if not (used and used.get("url") == link.url)
+        ]
+        result["skipped"] = skipped
+    return compact(result)
+
+
+async def _le_file_text(path: str) -> tuple[str, dict[str, Any]]:
+    bs = client()
+    return await _file_text(await bs.le(path))
 
 
 async def _my_submission(course_id: int, folder_id: int) -> dict[str, Any]:
