@@ -35,8 +35,12 @@ python313Packages.buildPythonApplication {
   ];
 
   makeWrapperArgs = lib.optionals stdenv.hostPlatform.isLinux [
-    "--set-default PLAYWRIGHT_BROWSERS_PATH ${playwright-driver.browsers-chromium}"
-    "--set-default PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS true"
+    "--set-default"
+    "PLAYWRIGHT_BROWSERS_PATH"
+    "${playwright-driver.browsers-chromium}"
+    "--set-default"
+    "PLAYWRIGHT_SKIP_VALIDATE_HOST_REQUIREMENTS"
+    "true"
   ];
 
   pythonImportsCheck = [ "darkspace.cli" ];
