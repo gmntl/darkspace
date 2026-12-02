@@ -27,8 +27,9 @@ HOME = f"""<!doctype html><nav>
 
 SYLLABUS = "EAPS 111 Syllabus. Grading: exams 60 percent, labs 40 percent. " * 6
 
-TOOL_PAGE = f"""<!doctype html><body>Loading...</body><script>
-setTimeout(() => {{ document.body.innerText = {SYLLABUS!r}; }}, 800);
+TOOL_PAGE = """<!doctype html><body>Loading...</body><script>
+fetch("/api/doc", {credentials: "include"}).then(r => r.ok ? r.text() : "Forbidden")
+  .then(t => setTimeout(() => { document.body.innerText = t; }, 500));
 </script>"""
 
 SHADOW_TOOL_PAGE = f"""<!doctype html><body><doc-view></doc-view></body><script>
@@ -61,6 +62,7 @@ if (window.top === window) document.body.innerText = {SYLLABUS!r};
 async def test_get_syllabus_reads_simple_syllabus_from_navbar(make_client, monkeypatch, tool_page):
     playwright = pytest.importorskip("playwright.async_api")
     seen_cookies: list[str] = []
+    tool_agents: list[str] = []
 
     async def handle(route):
         request = route.request
@@ -95,8 +97,16 @@ async def test_get_syllabus_reads_simple_syllabus_from_navbar(make_client, monke
         if url.netloc == "school.simplesyllabus.com" and url.path == "/lti":
             redirect = f"<script>location.replace('{BASE}/d2l/lti/authenticate?state=1')</script>"
             return await route.fulfill(body=redirect, **html)
+        if url.netloc == "school.simplesyllabus.com":
+            tool_agents.append((await request.all_headers()).get("user-agent", ""))
         if url.netloc == "school.simplesyllabus.com" and url.path == "/launch":
-            return await route.fulfill(body=tool_page, **html)
+            headers = {"Set-Cookie": "ss=1; Path=/; Secure; SameSite=None"}
+            return await route.fulfill(body=tool_page, headers=headers, **html)
+        if url.netloc == "school.simplesyllabus.com" and url.path == "/api/doc":
+            ok = "ss=1" in (await request.all_headers()).get("cookie", "")
+            return await route.fulfill(
+                status=200 if ok else 403, body=SYLLABUS if ok else "", content_type="text/plain"
+            )
         await route.abort()
 
     original = playwright.Browser.new_context
@@ -137,3 +147,4 @@ async def test_get_syllabus_reads_simple_syllabus_from_navbar(make_client, monke
         {"text": "Syllabus policy", "url": BASE + "/d2l/lms/syllabus-policy.html"}
     ]
     assert seen_cookies and all("d2lSessionVal=good" in c for c in seen_cookies)
+    assert tool_agents and not any("Headless" in agent for agent in tool_agents)

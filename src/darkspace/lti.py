@@ -18,8 +18,10 @@ TOOL_HOSTS = ("simplesyllabus.com",)
 MIN_TEXT = 200
 STABLE_POLLS = 3
 STABLE_POLLS_UNKNOWN_HOST = 8
-FRAME_SECONDS = 25.0
-MAX_PROBLEMS = 8
+FRAME_SECONDS = 20.0
+MAX_PROBLEMS = 12
+IGNORED_HOSTS = ("sentry.io",)
+CONSOLE_NOISE = ("Permissions-Policy", "Failed to load resource")
 
 _browser_lock = asyncio.Lock()
 
@@ -180,29 +182,66 @@ async def _wait_for_text(page: Any, host: str, seconds: float) -> _Wait:
     return result
 
 
-def _watch_network(context: Any, host: str) -> list[str]:
-    """Record failed requests to other hosts and console errors, for error messages."""
-    problems: list[str] = []
+class _Network:
+    """Record LTI tool launches, and failed requests and console errors for error messages."""
 
-    def add(problem: str) -> None:
-        if len(problems) < MAX_PROBLEMS:
-            problems.append(problem[:160])
+    def __init__(self, context: Any, host: str) -> None:
+        self.host = host
+        self.phase = "frame"
+        self.problems: list[str] = []
+        self.launches: list[str] = []
+        self._bodies: list[asyncio.Task[None]] = []
+        context.on("request", self._on_request)
+        context.on("response", self._on_response)
+        context.on("requestfailed", self._on_failed)
+        context.on("console", self._on_console)
 
-    def on_response(response: Any) -> None:
-        if response.status >= 400 and httpx.URL(response.url).host != host:
-            add(f"{response.status} {_frame_location(response.url)}")
+    def _add(self, problem: str) -> None:
+        if len(self.problems) < MAX_PROBLEMS:
+            self.problems.append(f"{self.phase}: {problem}"[:240])
 
-    def on_failed(request: Any) -> None:
-        if httpx.URL(request.url).host != host:
-            add(f"failed {_frame_location(request.url)}: {request.failure}")
+    def _ignored(self, url: str) -> bool:
+        parsed = httpx.URL(url)
+        return parsed.host == self.host or parsed.host.endswith(IGNORED_HOSTS)
 
-    def on_page(page: Any) -> None:
-        page.on("console", lambda m: m.type == "error" and add(f"console: {m.text}"))
+    def _on_request(self, request: Any) -> None:
+        url = httpx.URL(request.url)
+        if url.host == self.host and "/toolLaunch/" in url.path and not self.launches:
+            self.launches.append(request.url)
 
-    context.on("response", on_response)
-    context.on("requestfailed", on_failed)
-    context.on("page", on_page)
-    return problems
+    def _on_response(self, response: Any) -> None:
+        if response.status >= 400 and not self._ignored(response.url):
+            self._bodies.append(asyncio.ensure_future(self._add_response(response)))
+
+    async def _add_response(self, response: Any) -> None:
+        try:
+            body = " ".join((await response.text()).split())[:120]
+        except Exception:
+            body = ""
+        self._add(f"{response.status} {_frame_location(response.url)} {body}".strip())
+
+    def _on_failed(self, request: Any) -> None:
+        if not self._ignored(request.url):
+            self._add(f"failed {_frame_location(request.url)}: {request.failure}")
+
+    def _on_console(self, message: Any) -> None:
+        text = message.text
+        if message.type == "error" and not any(noise in text for noise in CONSOLE_NOISE):
+            self._add(f"console: {text}")
+
+    async def summary(self) -> str:
+        await asyncio.gather(*self._bodies, return_exceptions=True)
+        return "; ".join(self.problems) or "none"
+
+
+async def _browser_user_agent(browser: Any) -> str:
+    """Return the browser's user agent as a normal, not headless, Chrome."""
+    page = await browser.new_page()
+    try:
+        agent = await page.evaluate("navigator.userAgent")
+    finally:
+        await page.close()
+    return agent.replace("HeadlessChrome/", "Chrome/")
 
 
 async def read_tool_page(
@@ -210,8 +249,8 @@ async def read_tool_page(
 ) -> ToolPage:
     """Open a Brightspace page in headless Chromium and return the text of the LTI tool.
 
-    If the tool does not show text in its frame, darkspace opens the tool's URL as a
-    top-level page in the same browser, which has the tool session from the launch.
+    If the tool does not show text in its frame, darkspace launches the tool again in a
+    top-level page, so that the tool's cookies are first-party.
     """
     try:
         from playwright.async_api import Error as PlaywrightError
@@ -231,14 +270,15 @@ async def read_tool_page(
                 headless=True,
                 channel=None if executable else "chromium",
                 executable_path=executable,
+                args=["--disable-blink-features=AutomationControlled"],
             )
         except PlaywrightError as exc:
             raise BrightspaceError(
                 f"Cannot start the browser: {exc}\nRun `uv run playwright install chromium`."
             ) from exc
         try:
-            context = await browser.new_context()
-            problems = _watch_network(context, host)
+            context = await browser.new_context(user_agent=await _browser_user_agent(browser))
+            network = _Network(context, host)
             await context.add_cookies(
                 [
                     {
@@ -255,14 +295,16 @@ async def read_tool_page(
             page = await context.new_page()
             await page.goto(url, wait_until="domcontentloaded", timeout=timeout * 1000)
             framed = await _wait_for_text(page, host, min(FRAME_SECONDS, timeout))
-            result, shown = framed, page
-            if not framed.text and framed.tool_url:
+            result, shown, launched = framed, page, None
+            top_url = network.launches[0] if network.launches else framed.tool_url
+            if len(framed.text) < MIN_TEXT and top_url:
+                network.phase = "top"
                 top = await context.new_page()
                 remaining = max(timeout - (loop.time() - started), 10.0)
-                await top.goto(
-                    framed.tool_url, wait_until="domcontentloaded", timeout=remaining * 1000
-                )
-                result, shown = await _wait_for_text(top, host, remaining), top
+                await top.goto(top_url, wait_until="domcontentloaded", timeout=remaining * 1000)
+                launched = await _wait_for_text(top, host, remaining)
+                if len(launched.text) >= len(framed.text):
+                    result, shown = launched, top
             if not result.text:
                 path = state_dir() / "lti-failure.png"
                 path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
@@ -271,8 +313,8 @@ async def read_tool_page(
                 raise BrightspaceError(
                     f"The tool page did not show text in {timeout:.0f} seconds. "
                     f"Frames: {frames}. Tool frame: {framed.details}. "
-                    f"Top-level page: {result.details if shown is not page else 'not tried'}. "
-                    f"Problems: {problems or 'none'}. A screenshot is in {path}."
+                    f"Top-level launch: {launched.details if launched else 'not tried'}. "
+                    f"Problems: {await network.summary()}. A screenshot is in {path}."
                 )
             return ToolPage(result.text, result.frame_url)
         except PlaywrightError as exc:
